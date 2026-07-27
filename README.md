@@ -28,7 +28,7 @@ Installation
 --------------
 * Clone this repo
 * Create config based on config.py.example
-* Create venv: `python -m pip venv && source venv/bin/activate && pip install -r requirements.txt`
+* Create venv: `python -m pip venv && source venv/bin/activate && pip install .`
 
 Usage
 ------
