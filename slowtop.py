@@ -604,11 +604,11 @@ class SlowQueryApp(App[None]):
     ) -> None:
         table = self.query_one(DataTable)
         # If it was already filtered, we first recreate the original
-        if self.filter:
+        if self.filtered:
             table.clear(columns=True)
             self.on_mount()
         to_remove = []
-        for row_key, row in table.rows.items():
+        for row_key, _row in table.rows.items():
             value = table.get_cell(row_key, column).plain
             if filter_text(
                 value,
