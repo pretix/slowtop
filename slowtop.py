@@ -132,7 +132,7 @@ class PostgreSQL:
             psycopg.connect(**connection)
         except psycopg.OperationalError as e:
             print(f"Cloud not connect to database, check configuration\n{e}")
-            sys.exit(1)
+            sys.exit(3)
         self.PG_CONNINFO = connection
 
     def run_explain_analyze(self, sql: str) -> str:
@@ -911,24 +911,26 @@ def main() -> None:
 
     try:
         config = tomllib.loads(args.config_file.read_text())
-        EXTRA_FIELDS = config.get('EXTRA_FIELDS', [])
-        LOCALE = config['LOCALE']
-        LOG_DIR = Path(config['LOG_DIR'])
-        pg = PostgreSQL(config["PG_CONNINFO"])
-        analyzer = Analyzer(
-            config["API_URL"],
-            ""  # FIXME?
-        )
+    except tomllib.TOMLDecodeError as ex:
+        print(f"Invalid config file {args.config_file} – {ex}", file=sys.stderr)
+        print(f"See {CONFIG_EXAMPLE} for an example config file.", file=sys.stderr)
+        sys.exit(1)
     except FileNotFoundError:
         print(
-            f"Error: config file {args.config_file} not found. Please create it based on {CONFIG_EXAMPLE}."
-        )
-        sys.exit(1)
-    except KeyError as ex:
-        print(
-            f"Error: config parameter not found ({ex}) Please create it based on {CONFIG_EXAMPLE}."
+            f"Config file {args.config_file} not found – see {CONFIG_EXAMPLE} for an example",
+            file=sys.stderr,
         )
         sys.exit(2)
+
+    EXTRA_FIELDS = config.get("EXTRA_FIELDS", [])
+    LOCALE = config.get("LOCALE", "")
+    LOG_DIR = Path(config.get("LOG_DIR", "/var/log/postgresql"))
+
+    pg = PostgreSQL(config.get("PG_CONNECTION", {}))
+    analyzer = Analyzer(
+        config.get("API_URL", "https://explain.dalibo.com"),
+        config.get("API_PASS", ""),
+    )
 
     locale.setlocale(locale.LC_ALL, LOCALE)
 
