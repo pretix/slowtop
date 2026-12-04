@@ -7,17 +7,19 @@ API_URL = "https://explain.dalibo.com"
 # Path to the directory where PostgreSQL log files are stored.
 LOG_DIR = "/var/log/postgresql"
 
-authors = [
-    {name = "Michael Schönitzer", email = "schoenitzer@pretix.eu"}
-]
-
-# Database connection string for PostgreSQL. This should be a string in the format:
-PG_CONNINFO = "host=localhost dbname=mydb user=myuser password=mypass"
-
 # Locale to use for formatting numbers and dates.
 # This should be a string like "en_US.UTF-8" or "fr_FR.UTF-8".
 # Leave empty to use the system locale
 LOCALE = ""
+
+# Database connection string for PostgreSQL.
+# Can be a list of key-value pairs or a postgresql:// URI
+#PG_CONNECTION = "host=localhost dbname=mydb user=myuser password=mypass"
+[PG_CONNECTION]
+host = "localhost"
+dbname = "mydb"
+user = "myuser"
+password = "mypass"
 
 # OPTIONAL: Define custom fields to extract from the queries
 # see https://toml.io/en/v1.0.0#array-of-tables
