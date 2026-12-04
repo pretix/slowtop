@@ -103,28 +103,9 @@ class QueryGroup:
     extra_fields: dict[str, str] = field(default_factory=dict, hash=False)
 
 
-def osc52_copy(text: str, driver=sys.stdout) -> None:
-    encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
-    driver.write(f"\033]52;c;{encoded}\a")
-    driver.flush()
-
-
-def filter_text(text: str, filter_str: str, filter_mode: str, inverse: bool):
-    if filter_mode == "exact":
-        if filter_str != text:
-            return not inverse
-    elif filter_mode == "substring":
-        if filter_str not in text:
-            return not inverse
-    elif filter_mode == "regex":
-        if not re.search(filter_str, text):
-            return not inverse
-    else:
-        raise ValueError(f"Invalid filter_mode: {filter_mode}")
-    return inverse
-
-
 class PostgreSQL:
+    """Helper class to connect to PostgreSQL"""
+
     def __init__(self, connection: str | dict):
         # Psycopg accepts either a connection string or key-value-pairs
         if isinstance(connection, str):
@@ -138,6 +119,7 @@ class PostgreSQL:
         self.PG_CONNINFO = connection
 
     def run_explain_analyze(self, sql: str) -> str:
+        """Run EXPLAIN (ANALYZE, FORMAT JSON) on the given SQL query and return the plan"""
         explain_sql = f"""\
         EXPLAIN (
             ANALYZE,
@@ -157,6 +139,7 @@ class PostgreSQL:
         return json.dumps(rows[0][0], indent=2)
 
     def get_pg_stat_statements(self) -> list[QueryGroup]:
+        """Get queries from pg_stat_statements"""
         sql = """
         SELECT query, queryid, calls, total_exec_time, mean_exec_time, max_exec_time
         FROM pg_stat_statements;
@@ -191,6 +174,8 @@ class PostgreSQL:
 
 
 class Analyzer:
+    """Helper class to connect to the explain.dalibo.com API"""
+
     def __init__(self, url: str, password: str):
         self.api_url = url
         self.password = password
@@ -213,8 +198,42 @@ class Analyzer:
         return (url, delete_url)
 
 
+def osc52_copy(text: str, driver=sys.stdout) -> None:
+    """Copy text to the clipboard using OSC 52 escape sequence"""
+    encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    driver.write(f"\033]52;c;{encoded}\a")
+    driver.flush()
+
+
+def filter_text(text: str, filter_str: str, filter_mode: str, inverse: bool):
+    """Filter text based on a filter string and mode"""
+    if filter_mode == "exact":
+        if filter_str != text:
+            return not inverse
+    elif filter_mode == "substring":
+        if filter_str not in text:
+            return not inverse
+    elif filter_mode == "regex":
+        if not re.search(filter_str, text):
+            return not inverse
+    else:
+        raise ValueError(f"Invalid filter_mode: {filter_mode}")
+    return inverse
+
+
+def shorten_str(text: str, max_length: int = 80) -> str:
+    """Shorten a string to a maximum length, adding ellipsis if necessary"""
+    text = text.replace("\n", " ")
+
+    if len(text) <= max_length:
+        return text
+
+    return text[: max_length - 1] + "…"
+
+
 @lru_cache(maxsize=1024)
 def format_sql(sql: str, inline=False) -> str:
+    """Pretty-print and color SQL using sqlparse, with optional inline formatting"""
     # Huge queries can cause pglast or textual to freeze, so we limit the size
     # of the query to 10000 characters
     shortened = False
@@ -245,16 +264,8 @@ def format_sql(sql: str, inline=False) -> str:
         return sql
 
 
-def shorten_str(text: str, max_length: int = 80) -> str:
-    text = text.replace("\n", " ")
-
-    if len(text) <= max_length:
-        return text
-
-    return text[: max_length - 1] + "…"
-
-
 def extract_runtime_ms(message: str) -> float | None:
+    """Extract runtime in milliseconds from a PostgreSQL log message"""
     if not message.startswith("duration: "):
         return None
 
@@ -266,6 +277,7 @@ def extract_runtime_ms(message: str) -> float | None:
 
 
 def extract_query(message: str) -> str:
+    """Extract SQL query from a PostgreSQL log message"""
     if message == "":
         return ""
     lines = message.splitlines()
@@ -289,6 +301,7 @@ def extract_query(message: str) -> str:
 
 
 def extract_plan(message: str) -> str:
+    """Extract SQL plan from a PostgreSQL log message"""
     lines = message.splitlines()
     if len(lines) < 2 or " plan: " not in lines[0]:
         return ""
@@ -297,6 +310,7 @@ def extract_plan(message: str) -> str:
 
 
 def extract_regex(regex: re.Pattern, sql: str) -> str:
+    """Extract a regex match from a SQL string"""
     match = regex.search(sql)
     if match:
         # Return first capturing group that is not None
@@ -307,6 +321,7 @@ def extract_regex(regex: re.Pattern, sql: str) -> str:
 
 
 def find_latest_log(log_dir: Path) -> Path:
+    """Find the latest PostgreSQL log file in the given directory"""
     files = sorted(
         log_dir.glob("postgresql-*.json"),
         key=lambda p: p.stat().st_mtime,
@@ -320,6 +335,12 @@ def find_latest_log(log_dir: Path) -> Path:
 
 
 def aggregate(set_: set, aggregation_mode: str) -> int | str:
+    """Aggregate a set of values (i.e. SlowQuerys) based on the aggregation mode.
+    Supported aggregation modes:
+    - "count": return the number of elements in the set
+    - "sample": return a sample element from the set
+    - "list": return a comma-separated list of elements in the set
+    """
     if aggregation_mode == "count":
         return len({e for e in set_ if e != "-"})
     elif aggregation_mode == "sample":
@@ -335,6 +356,7 @@ def group_queries(
     group_by: str = "query_id",
     EXTRA_FIELDS: list[dict[str, str]] = {},
 ) -> list[QueryGroup]:
+    """Group queries by a given field (query_id, query, plan…) and aggregate the other fields"""
     groups: dict[str, list[SlowQuery]] = defaultdict(list)
 
     for query in queries:
@@ -384,6 +406,7 @@ def group_queries(
 
 
 def parse_log_file(path: Path, EXTRA_FIELDS: list[dict[str, str]]) -> list[SlowQuery]:
+    """Parse a PostgreSQL log file and return a list of SlowQuery objects"""
     result: list[SlowQuery] = []
 
     with path.open("r", encoding="utf-8") as handle:
@@ -428,6 +451,7 @@ def parse_log_file(path: Path, EXTRA_FIELDS: list[dict[str, str]]) -> list[SlowQ
 def parse_log_files(
     paths: list[Path], extra_fields: list[dict[str, str]]
 ) -> list[SlowQuery]:
+    """Parse multiple PostgreSQL log files and return a list of SlowQuery objects"""
     result: list[SlowQuery] = []
     for path in paths:
         result.extend(parse_log_file(path, extra_fields))
@@ -465,6 +489,7 @@ class FilterScreen(Screen):
         width: 100%;
     }
     """
+    app: SlowQueryApp
 
     def __init__(self, column_list: list[str]):
         super().__init__()
