@@ -29,7 +29,9 @@ from textual.widgets.data_table import ColumnKey
 APP_NAME = "slowtop"
 VERSION = "0.1.0"
 
-# example config file
+# Config file locations
+USER_CONFIG_FILE = Path.home() / ".config" / "slowtop.cfg"
+SYSTEM_CONFIG_FILE = Path("/etc/slowtop/slowtop.cfg")
 CONFIG_EXAMPLE = Path(__file__).parent / "slowtop.cfg.example"
 CONFIG_EXAMPLE = (
     CONFIG_EXAMPLE if CONFIG_EXAMPLE.exists() else Path("slowtop.cfg.example")
@@ -132,7 +134,7 @@ class PostgreSQL:
             psycopg.connect(**connection)
         except psycopg.OperationalError as e:
             print(f"Cloud not connect to database, check configuration\n{e}")
-            sys.exit(3)
+            sys.exit(4)
         self.PG_CONNINFO = connection
 
     def run_explain_analyze(self, sql: str) -> str:
@@ -876,9 +878,8 @@ def main() -> None:
         "-c",
         "--config-file",
         type=Path,
-        default=Path("~/.config/slowtop.cfg").expanduser(),
         help="Path to slowtop config file"
-        + " (default: ~/.config/slowtop.cfg;"
+        + " (default: ~/.config/slowtop.cfg or /etc/slowtop/slowtop.cfg;"
         + f" see {CONFIG_EXAMPLE})",
     )
     parser.add_argument(
@@ -909,18 +910,36 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    try:
-        config = tomllib.loads(args.config_file.read_text())
-    except tomllib.TOMLDecodeError as ex:
-        print(f"Invalid config file {args.config_file} – {ex}", file=sys.stderr)
-        print(f"See {CONFIG_EXAMPLE} for an example config file.", file=sys.stderr)
-        sys.exit(1)
-    except FileNotFoundError:
-        print(
-            f"Config file {args.config_file} not found – see {CONFIG_EXAMPLE} for an example",
-            file=sys.stderr,
-        )
-        sys.exit(2)
+    if args.config_file:
+        config_file = args.config_file
+    elif USER_CONFIG_FILE.exists():
+        config_file = USER_CONFIG_FILE
+    elif SYSTEM_CONFIG_FILE.exists():
+        config_file = SYSTEM_CONFIG_FILE
+    else:
+        config_file = None
+
+    if config_file:
+        try:
+            config = tomllib.loads(config_file.read_text())
+        except tomllib.TOMLDecodeError as ex:
+            print(f"Invalid config file {args.config_file} – {ex}", file=sys.stderr)
+            print(f"See {CONFIG_EXAMPLE} for an example config file.", file=sys.stderr)
+            sys.exit(1)
+        except FileNotFoundError:
+            print(
+                f"Config file {args.config_file} not found – see {CONFIG_EXAMPLE} for an example",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        except PermissionError:
+            print(
+                f"Permission denied reading config file {args.config_file}",
+                file=sys.stderr,
+            )
+            sys.exit(3)
+    else:
+        config = {}
 
     EXTRA_FIELDS = config.get("EXTRA_FIELDS", [])
     LOCALE = config.get("LOCALE", "")
