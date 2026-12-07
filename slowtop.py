@@ -39,24 +39,36 @@ CONFIG_EXAMPLE = (
 
 
 COLUMNS_PLAIN = [
-    {"name": "Time", "key": "time", "justify": "left"},
-    {"name": "Runtime [ms]", "key": "runtime", "justify": "right"},
-    {"name": "PS", "key": "ps", "justify": "left"},
-    {"name": "SQL", "key": "sql", "justify": "left"},
-    {"name": "QueryId", "key": "query_id", "justify": "left"},
+    {"name": "Time", "key": "time", "justify": "left", "type": "text"},
+    {"name": "Runtime [ms]", "key": "runtime", "justify": "right", "type": "number"},
+    {"name": "PS", "key": "ps", "justify": "left", "type": "text"},
+    {"name": "SQL", "key": "sql", "justify": "left", "type": "text"},
+    {"name": "QueryId", "key": "query_id", "justify": "left", "type": "text"},
 ]
 COLUMNS_GROUPED = [
-    {"name": "Count", "key": "count", "justify": "right"},
-    {"name": "Avg [ms]", "key": "avg_runtime", "justify": "right"},
-    {"name": "Max [ms]", "key": "max_runtime", "justify": "right"},
-    {"name": "Total [ms]", "key": "total_runtime", "justify": "right"},
+    {"name": "Count", "key": "count", "justify": "right", "type": "number"},
+    {"name": "Avg [ms]", "key": "avg_runtime", "justify": "right", "type": "number"},
+    {"name": "Max [ms]", "key": "max_runtime", "justify": "right", "type": "number"},
+    {
+        "name": "Total [ms]",
+        "key": "total_runtime",
+        "justify": "right",
+        "type": "number",
+    },
     {
         "name": "QueryId",
         "key": "query_id",
         "justify": "left",
         "aggregation": "count",
+        "type": "text",
     },
-    {"name": "SQL", "key": "sql", "justify": "left", "aggregation": "sample"},
+    {
+        "name": "SQL",
+        "key": "sql",
+        "justify": "left",
+        "aggregation": "sample",
+        "type": "text",
+    },
 ]
 
 
@@ -205,20 +217,56 @@ def osc52_copy(text: str, driver=sys.stdout) -> None:
     driver.flush()
 
 
-def filter_text(text: str, filter_str: str, filter_mode: str, inverse: bool):
-    """Filter text based on a filter string and mode"""
-    if filter_mode == "exact":
-        if filter_str != text:
-            return not inverse
-    elif filter_mode == "substring":
-        if filter_str not in text:
-            return not inverse
-    elif filter_mode == "regex":
-        if not re.search(filter_str, text):
-            return not inverse
-    else:
-        raise ValueError(f"Invalid filter_mode: {filter_mode}")
-    return inverse
+def matches_filter(
+    cell_content: Text | Number, filter_str: str, filter_mode: str, inverse: bool
+) -> bool:
+    """Check whether cell_content matches the given filter criteria.
+
+    Args:
+        cell_content: The content of the cell to filter.
+        filter_str: The filter expression or comparison value.
+        filter_mode: The matching mode (exact, equal, substring,
+            regex, smaller, or greater).
+        inverse: If True, invert the matching result.
+
+    Returns:
+        True if the content of the cell matches the filter criteria (or does not
+        match when inverse is True).
+    """
+    assert isinstance(
+        cell_content, (Text, Number)
+    ), "cell_content must be Text or Number"
+
+    if isinstance(cell_content, Text):
+        value = cell_content.plain
+        if filter_mode == "exact":
+            matched = value == filter_str
+        elif filter_mode == "substring":
+            matched = filter_str
+        elif filter_mode == "regex":
+            matched = re.search(filter_str, value) is not None
+        else:
+            raise ValueError(f"Invalid filter_mode for Text type: {filter_mode}")
+    elif isinstance(cell_content, Number):
+        try:
+            filter_value: float = float(filter_str)
+            value: float = cell_content.value or float("inf")
+        except ValueError:
+            # Fall back to string comparison if filter_str is not a number
+            filter_value: str = filter_str
+            value: str = cell_content.plain
+        assert type(value) is type(filter_value), "Type mismatch"
+
+        if filter_mode == "equal":
+            matched = value == filter_value
+        elif filter_mode == "smaller":
+            matched = value < filter_value
+        elif filter_mode == "greater":
+            matched = value > filter_value
+        else:
+            raise ValueError(f"Invalid filter_mode for Number type: {filter_mode}")
+
+    return matched != inverse
 
 
 def shorten_str(text: str, max_length: int = 80) -> str:
@@ -491,25 +539,57 @@ class FilterScreen(Screen):
     """
     app: SlowQueryApp
 
-    def __init__(self, column_list: list[str]):
+    def __init__(self, column_defs: list[dict[str, str]]):
         super().__init__()
-        self.column_list = column_list
-        self.radio_buttons = []
-        self.modes = [
+        self.column_typed = {c["key"]: c.get("type", "text") for c in column_defs}
+        self.current_type = None
+
+    def get_text_filter_modes(self):
+        return [
             RadioButton("substring", value=True),
             RadioButton("exact"),
             RadioButton("regex"),
         ]
 
+    def get_numeric_filter_modes(self):
+        return [
+            RadioButton("equal", value=True),
+            RadioButton("smaller"),
+            RadioButton("greater"),
+        ]
+
+    async def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id != "column":
+            return
+
+        column = str(event.value)
+        if column not in self.column_typed:
+            return
+
+        modes = (
+            self.get_numeric_filter_modes()
+            if self.column_typed[column] == "number"
+            else self.get_text_filter_modes()
+        )
+
+        old_radio_set = self.query_one("#mode", RadioSet)
+        parent = self.query_one("#dialog", Vertical)
+        checkbox = self.query_one("#inverse")
+
+        await old_radio_set.remove()
+        await parent.mount(RadioSet(*modes, id="mode"), before=checkbox)
+
     def compose(self) -> ComposeResult:
         yield Vertical(
             Label("Filter Table", id="title"),
-            Select.from_values(self.column_list, id="column", value="sql"),
+            Select.from_values(
+                self.column_typed.keys(), id="column", value="sql", allow_blank=False
+            ),
             Input(
                 placeholder="Type filter text…",
                 id="filter",
             ),
-            RadioSet(*self.modes, id="mode"),
+            RadioSet(*self.get_text_filter_modes(), id="mode"),
             Checkbox("Inverse", id="inverse"),
             Button("Apply Filter", variant="primary", id="apply"),
             id="dialog",
@@ -525,13 +605,13 @@ class FilterScreen(Screen):
         self.apply_filter()
 
     def apply_filter(self) -> None:
-        column = self.query_one("#column")
-        input_widget = self.query_one("#filter")
-        mode = self.query_one("#mode")
-        inverse = self.query_one("#inverse")
+        column = self.query_one("#column", Select)
+        input_widget = self.query_one("#filter", Input)
+        mode = self.query_one("#mode", RadioSet)
+        inverse = self.query_one("#inverse", Checkbox)
 
         self.app.filter(
-            column=column.value,
+            column=str(column.value),
             filter_str=input_widget.value,
             filter_mode=mode.pressed_button.label.plain,
             inverse=inverse.value,
@@ -680,7 +760,7 @@ class SlowQueryApp(App[None]):
             self.update_details()
 
     def action_filter(self) -> None:
-        self.push_screen(FilterScreen([c["key"] for c in self.columns]))
+        self.push_screen(FilterScreen(self.columns))
 
     def filter(
         self, column: str, filter_str: str, filter_mode: str, inverse: bool
@@ -692,8 +772,8 @@ class SlowQueryApp(App[None]):
             self.on_mount()
         to_remove = []
         for row_key, _row in table.rows.items():
-            value = table.get_cell(row_key, column).plain
-            if filter_text(
+            value = table.get_cell(row_key, column)
+            if not matches_filter(
                 value,
                 filter_str=filter_str,
                 filter_mode=filter_mode,
