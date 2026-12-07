@@ -79,14 +79,17 @@ class Text(rich.text.Text):
 class Number(rich.text.Text):
     def __init__(
         self,
-        value: float | int | None,
+        value: float | int,
         justify: Literal["default", "left", "center", "right", "full"] | None = "right",
+        add_asterisk: bool = False,
         *args,
         **kwargs,
     ) -> None:
         self.value = value
-        if value is None:
+        if value == float("inf"):
             value_str = "-"
+        elif add_asterisk:
+            value_str = f"{round(value):n}*"
         else:
             value_str = f"{round(value):n}"
         super().__init__(value_str, justify=justify, *args, **kwargs)
@@ -95,7 +98,7 @@ class Number(rich.text.Text):
 @dataclass(slots=True, unsafe_hash=True)
 class SlowQuery:
     time: str
-    runtime_ms: float
+    runtime_ms: Optional[float]
     ps: str
     sql: str
     plan: str
@@ -109,9 +112,10 @@ class QueryGroup:
     sql: str
     plan: str
     count: int
-    total_runtime_ms: float
-    avg_runtime_ms: float
-    max_runtime_ms: float
+    total_runtime_ms: Optional[float]
+    avg_runtime_ms: Optional[float]
+    max_runtime_ms: Optional[float]
+    includes_cancled: bool = False
     extra_fields: dict[str, str] = field(default_factory=dict, hash=False)
 
 
@@ -417,6 +421,17 @@ def group_queries(
 
     for group, items in groups.items():
         runtimes = [q.runtime_ms for q in items]
+        finite_runtimes = [r for r in runtimes if r < float("inf")]
+        if finite_runtimes:
+            avg_runtime = sum(finite_runtimes) / len(finite_runtimes)
+            max_runtime = max(finite_runtimes)
+            total_runtime = sum(finite_runtimes)
+            tainted = len(finite_runtimes) < len(runtimes)
+        else:
+            avg_runtime = float("inf")
+            max_runtime = float("inf")
+            total_runtime = float("inf")
+            tainted = False
 
         # Aggregate fields
         extra_fields = {}
@@ -443,9 +458,10 @@ def group_queries(
                 sql=items[0].sql,
                 plan=items[0].plan,
                 count=len(items),
-                total_runtime_ms=sum(runtimes),
-                avg_runtime_ms=sum(runtimes) / len(runtimes),
-                max_runtime_ms=max(runtimes),
+                total_runtime_ms=total_runtime,
+                avg_runtime_ms=avg_runtime,
+                max_runtime_ms=max_runtime,
+                includes_cancled=tainted,
                 extra_fields=extra_fields,
             )
         )
@@ -467,15 +483,23 @@ def parse_log_file(path: Path, EXTRA_FIELDS: list[dict[str, str]]) -> list[SlowQ
             message = entry.get("message")
             if not isinstance(message, str):
                 continue
-            if not message.startswith("duration: "):
+            if message.startswith("duration: "):
+                # Long running query
+                runtime_ms = extract_runtime_ms(message)
+                if runtime_ms is None:
+                    continue
+
+                sql = extract_query(message)
+                plan = extract_plan(message)
+            elif message == "canceling statement due to statement timeout":
+                # The query was canceled due to a timeout
+                runtime_ms = float("inf")
+                sql = entry.get("statement")
+                plan = ""
+            else:
+                # Ignore other log messages
                 continue
 
-            runtime_ms = extract_runtime_ms(message)
-            if runtime_ms is None:
-                continue
-
-            sql = extract_query(message)
-            plan = extract_plan(message)
             extra_fields = {
                 field["key"]: extract_regex(re.compile(field["regex"]), sql)
                 for field in EXTRA_FIELDS
@@ -901,9 +925,9 @@ class SlowQueryApp(App[None]):
             for index, group in enumerate(self.grouped_queries[self.grouped_by]):
                 table.add_row(
                     Number(group.count),
-                    Number(group.avg_runtime_ms),
-                    Number(group.max_runtime_ms),
-                    Number(group.total_runtime_ms),
+                    Number(group.avg_runtime_ms, add_asterisk=group.includes_cancled),
+                    Number(group.max_runtime_ms, add_asterisk=group.includes_cancled),
+                    Number(group.total_runtime_ms, add_asterisk=group.includes_cancled),
                     Text(str(group.query_id)),
                     Text(
                         shorten_str(
