@@ -127,13 +127,15 @@ class PostgreSQL:
         # Psycopg accepts either a connection string or key-value-pairs
         if isinstance(connection, str):
             connection = {"conninfo": connection}
+        self.PG_CONNINFO = connection
+
+    def check_connection(self) -> bool:
         # Check connection
         try:
-            psycopg.connect(**connection)
-        except psycopg.OperationalError as e:
-            print(f"Cloud not connect to database, check configuration\n{e}")
-            sys.exit(4)
-        self.PG_CONNINFO = connection
+            psycopg.connect(**self.PG_CONNINFO).close()
+        except psycopg.OperationalError:
+            return False
+        return True
 
     def run_explain_analyze(self, sql: str) -> str:
         """Run EXPLAIN (ANALYZE, FORMAT JSON) on the given SQL query and return the plan"""
@@ -709,6 +711,13 @@ class SlowQueryApp(App[None]):
         self.sort_reverse = True
         self.selected_row = 0
         self.filtered = False
+        if not pg.check_connection():
+            # Show a warning if the connection to the database failed
+            self.notify(
+                "Could not connect to the database. Some features will not work.",
+                severity="warning",
+            )
+            self.pg = None
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -997,6 +1006,9 @@ class SlowQueryApp(App[None]):
             query = self.get_selected_query()
             if query is None:
                 return False
+        if action == "explain_analyze":
+            if self.pg is None:
+                return False
         if action == "explain":
             query = self.get_selected_query()
             if not isinstance(query, SlowQuery) or not query.plan:
@@ -1095,6 +1107,12 @@ def main() -> None:
         parser.error("Cannot use --stat_statements and logfiles together")
 
     if args.stat_statements:
+        if not pg.check_connection():
+            print(
+                "Could not connect to PostgreSQL – check your PG_CONNECTION settings in the config file",
+                file=sys.stderr,
+            )
+            sys.exit(4)
         grouped_queries = pg.get_pg_stat_statements()
         app = SlowQueryApp(
             pg=pg,
