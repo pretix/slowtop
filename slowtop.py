@@ -581,9 +581,9 @@ class FilterScreen(Screen):
 
     def get_numeric_filter_modes(self):
         return [
-            RadioButton("equal", value=True),
+            RadioButton("greater", value=True),
+            RadioButton("equal"),
             RadioButton("smaller"),
-            RadioButton("greater"),
         ]
 
     async def on_select_changed(self, event: Select.Changed) -> None:
