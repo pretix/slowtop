@@ -759,6 +759,7 @@ class SlowQueryApp(App[None]):
             return
         details = self.query_one("#details", TextArea)
         details.load_text(format_sql(query.sql) + "\n\n" + query.plan)
+        self.refresh_bindings()
 
     def update_sort(self) -> None:
         table = self.query_one(DataTable)
@@ -893,6 +894,7 @@ class SlowQueryApp(App[None]):
         table = self.query_one(DataTable)
         table.clear(columns=True)
         self.on_mount()
+        self.refresh_bindings()
 
     def on_mount(self) -> None:
         table = self.query_one(DataTable)
