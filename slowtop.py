@@ -355,7 +355,7 @@ def extract_query(message: str) -> str:
 def extract_plan(message: str) -> str:
     """Extract SQL plan from a PostgreSQL log message"""
     lines = message.splitlines()
-    if len(lines) < 2 or " plan: " not in lines[0]:
+    if len(lines) < 2 or " plan:" not in lines[0]:
         return ""
     sql = "\n".join(lines[2:]).strip()
     return sql
