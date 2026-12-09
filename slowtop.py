@@ -7,6 +7,7 @@ import json
 import locale
 import re
 import sys
+import tomllib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -25,28 +26,50 @@ from textual.widgets import (Button, Checkbox, DataTable, Footer, Header,
                              TextArea)
 from textual.widgets.data_table import ColumnKey
 
-try:
-    from config import API_URL, EXTRA_FIELDS, LOCALE, LOG_DIR, PG_CONNINFO
-except ImportError:
-    print("Error: config.py not found. Please create it based on config.py.example.")
-    sys.exit(1)
-try:
-    from config import CACHE_SIZE
-except ImportError:
-    # Usually results in <100 MB ram, but still a useful amount of caching in many cases
-    CACHE_SIZE = 1024
-
-locale.setlocale(locale.LC_ALL, LOCALE)
-
 APP_NAME = "slowtop"
 VERSION = "0.1.0"
 
-# Make PG_CONNINFO compatible with both formats psycopg accepts
-# Either a connection string or key-value-pairs, here encapsulated in a dict
-if isinstance(PG_CONNINFO, str):
-    PG_CONNINFO = {"conninfo": PG_CONNINFO}
-elif not isinstance(PG_CONNINFO, dict):
-    raise ValueError("PostgreSQL connection not properly configured")
+# Config file locations
+USER_CONFIG_FILE = Path.home() / ".config" / "slowtop.cfg"
+SYSTEM_CONFIG_FILE = Path("/etc/slowtop/slowtop.cfg")
+CONFIG_EXAMPLE = Path(__file__).parent / "slowtop.cfg.example"
+CONFIG_EXAMPLE = (
+    CONFIG_EXAMPLE if CONFIG_EXAMPLE.exists() else Path("slowtop.cfg.example")
+)
+
+
+COLUMNS_PLAIN = [
+    {"name": "Time", "key": "time", "justify": "left", "type": "text"},
+    {"name": "Runtime [ms]", "key": "runtime", "justify": "right", "type": "number"},
+    {"name": "PS", "key": "ps", "justify": "left", "type": "text"},
+    {"name": "SQL", "key": "sql", "justify": "left", "type": "text"},
+    {"name": "QueryId", "key": "query_id", "justify": "left", "type": "text"},
+]
+COLUMNS_GROUPED = [
+    {"name": "Count", "key": "count", "justify": "right", "type": "number"},
+    {"name": "Avg [ms]", "key": "avg_runtime", "justify": "right", "type": "number"},
+    {"name": "Max [ms]", "key": "max_runtime", "justify": "right", "type": "number"},
+    {
+        "name": "Total [ms]",
+        "key": "total_runtime",
+        "justify": "right",
+        "type": "number",
+    },
+    {
+        "name": "QueryId",
+        "key": "query_id",
+        "justify": "left",
+        "aggregation": "count",
+        "type": "text",
+    },
+    {
+        "name": "SQL",
+        "key": "sql",
+        "justify": "left",
+        "aggregation": "sample",
+        "type": "text",
+    },
+]
 
 
 class Text(rich.text.Text):
@@ -56,14 +79,17 @@ class Text(rich.text.Text):
 class Number(rich.text.Text):
     def __init__(
         self,
-        value: float | int | None,
+        value: float | int,
         justify: Literal["default", "left", "center", "right", "full"] | None = "right",
+        add_asterisk: bool = False,
         *args,
         **kwargs,
     ) -> None:
         self.value = value
-        if value is None:
+        if value == float("inf"):
             value_str = "-"
+        elif add_asterisk:
+            value_str = f"{round(value):n}*"
         else:
             value_str = f"{round(value):n}"
         super().__init__(value_str, justify=justify, *args, **kwargs)
@@ -72,7 +98,7 @@ class Number(rich.text.Text):
 @dataclass(slots=True, unsafe_hash=True)
 class SlowQuery:
     time: str
-    runtime_ms: float
+    runtime_ms: Optional[float]
     ps: str
     sql: str
     plan: str
@@ -86,115 +112,180 @@ class QueryGroup:
     sql: str
     plan: str
     count: int
-    total_runtime_ms: float
-    avg_runtime_ms: float
-    max_runtime_ms: float
+    total_runtime_ms: Optional[float]
+    avg_runtime_ms: Optional[float]
+    max_runtime_ms: Optional[float]
+    includes_cancled: bool = False
     extra_fields: dict[str, str] = field(default_factory=dict, hash=False)
 
 
-COLUMNS_PLAIN = [
-    {"name": "Time", "key": "time", "justify": "left"},
-    {"name": "Runtime [ms]", "key": "runtime", "justify": "right"},
-    {"name": "PS", "key": "ps", "justify": "left"},
-    {"name": "SQL", "key": "sql", "justify": "left"},
-    {"name": "QueryId", "key": "query_id", "justify": "left"},
-]
-COLUMNS_PLAIN += EXTRA_FIELDS
-COLUMNS_GROUPED = [
-    {"name": "Count", "key": "count", "justify": "right"},
-    {"name": "Avg [ms]", "key": "avg_runtime", "justify": "right"},
-    {"name": "Max [ms]", "key": "max_runtime", "justify": "right"},
-    {"name": "Total [ms]", "key": "total_runtime", "justify": "right"},
-    {"name": "QueryId", "key": "query_id", "justify": "left", "aggregation": "count"},
-    {"name": "SQL", "key": "sql", "justify": "left", "aggregation": "sample"},
-] + EXTRA_FIELDS
+class PostgreSQL:
+    """Helper class to connect to PostgreSQL"""
+
+    def __init__(self, connection: str | dict):
+        # Psycopg accepts either a connection string or key-value-pairs
+        if isinstance(connection, str):
+            connection = {"conninfo": connection}
+        # Check connection
+        try:
+            psycopg.connect(**connection)
+        except psycopg.OperationalError as e:
+            print(f"Cloud not connect to database, check configuration\n{e}")
+            sys.exit(4)
+        self.PG_CONNINFO = connection
+
+    def run_explain_analyze(self, sql: str) -> str:
+        """Run EXPLAIN (ANALYZE, FORMAT JSON) on the given SQL query and return the plan"""
+        explain_sql = f"""\
+        EXPLAIN (
+            ANALYZE,
+            VERBOSE,
+            BUFFERS,
+            WAL,
+            SETTINGS,
+            FORMAT JSON
+        )
+        {sql}
+        """
+        with psycopg.connect(**self.PG_CONNINFO) as conn:
+            conn.set_read_only(True)
+            with conn.cursor() as cur:
+                cur.execute(explain_sql)
+                rows = cur.fetchall()
+        return json.dumps(rows[0][0], indent=2)
+
+    def get_pg_stat_statements(self) -> list[QueryGroup]:
+        """Get queries from pg_stat_statements"""
+        sql = """
+        SELECT query, queryid, calls, total_exec_time, mean_exec_time, max_exec_time
+        FROM pg_stat_statements;
+        """
+        with psycopg.connect(**self.PG_CONNINFO) as conn:
+            conn.set_read_only(True)
+            with conn.cursor() as cur:
+                cur.execute(sql)
+                rows = cur.fetchall()
+        query_groups = []
+        for (
+            query,
+            query_id,
+            calls,
+            total_exec_time,
+            mean_exec_time,
+            max_exec_time,
+        ) in rows:
+            query_groups.append(
+                QueryGroup(
+                    query_id=query_id,
+                    sql=query,
+                    plan="",
+                    count=calls,
+                    total_runtime_ms=total_exec_time,
+                    avg_runtime_ms=mean_exec_time,
+                    max_runtime_ms=max_exec_time,
+                )
+            )
+
+        return query_groups
+
+
+class Analyzer:
+    """Helper class to connect to the explain.dalibo.com API"""
+
+    def __init__(self, url: str, password: str):
+        self.api_url = url
+        self.password = password
+
+    @lru_cache(maxsize=1024)
+    def send_for_analysis(self, query: SlowQuery | QueryGroup) -> Tuple[str, str]:
+        r = requests.post(
+            self.api_url + "/new.json",
+            json={
+                "query": format_sql(query.sql),
+                "plan": query.plan,
+                "password": self.password,
+            },
+        )
+        r.raise_for_status()
+        delete_key = r.json().get("deleteKey")
+        plan_id = r.json().get("id")
+        url = self.api_url + "/plan/" + plan_id
+        delete_url = url + "/" + delete_key
+        return (url, delete_url)
 
 
 def osc52_copy(text: str, driver=sys.stdout) -> None:
+    """Copy text to the clipboard using OSC 52 escape sequence"""
     encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
     driver.write(f"\033]52;c;{encoded}\a")
     driver.flush()
 
 
-def filter_text(text: str, filter_str: str, filter_mode: str, inverse: bool):
-    if filter_mode == "exact":
-        if filter_str != text:
-            return not inverse
-    elif filter_mode == "substring":
-        if filter_str not in text:
-            return not inverse
-    elif filter_mode == "regex":
-        if not re.search(filter_str, text):
-            return not inverse
-    else:
-        raise ValueError(f"Invalid filter_mode: {filter_mode}")
-    return inverse
+def matches_filter(
+    cell_content: Text | Number, filter_str: str, filter_mode: str, inverse: bool
+) -> bool:
+    """Check whether cell_content matches the given filter criteria.
 
+    Args:
+        cell_content: The content of the cell to filter.
+        filter_str: The filter expression or comparison value.
+        filter_mode: The matching mode (exact, equal, substring,
+            regex, smaller, or greater).
+        inverse: If True, invert the matching result.
 
-def run_explain_analyze(sql: str) -> str:
-    explain_sql = f"""\
-EXPLAIN (
-    ANALYZE,
-    VERBOSE,
-    BUFFERS,
-    WAL,
-    SETTINGS,
-    FORMAT JSON
-)
-{sql}
-"""
-    with psycopg.connect(**PG_CONNINFO) as conn:
-        conn.set_read_only(True)
-        with conn.cursor() as cur:
-            cur.execute(explain_sql)
-            rows = cur.fetchall()
-    return json.dumps(rows[0][0], indent=2)
-
-
-def get_pg_stat_statements() -> list[QueryGroup]:
-    sql = """
-SELECT query, queryid, calls, total_exec_time, mean_exec_time, max_exec_time
-FROM pg_stat_statements;
+    Returns:
+        True if the content of the cell matches the filter criteria (or does not
+        match when inverse is True).
     """
-    with psycopg.connect(**PG_CONNINFO) as conn:
-        conn.set_read_only(True)
-        with conn.cursor() as cur:
-            cur.execute(sql)
-            rows = cur.fetchall()
-    query_groups = []
-    for query, query_id, calls, total_exec_time, mean_exec_time, max_exec_time in rows:
-        query_groups.append(
-            QueryGroup(
-                query_id=query_id,
-                sql=query,
-                plan="",
-                count=calls,
-                total_runtime_ms=total_exec_time,
-                avg_runtime_ms=mean_exec_time,
-                max_runtime_ms=max_exec_time,
-            )
-        )
+    assert isinstance(
+        cell_content, (Text, Number)
+    ), "cell_content must be Text or Number"
 
-    return query_groups
+    if isinstance(cell_content, Text):
+        value = cell_content.plain
+        if filter_mode == "exact":
+            matched = value == filter_str
+        elif filter_mode == "substring":
+            matched = filter_str
+        elif filter_mode == "regex":
+            matched = re.search(filter_str, value) is not None
+        else:
+            raise ValueError(f"Invalid filter_mode for Text type: {filter_mode}")
+    elif isinstance(cell_content, Number):
+        try:
+            filter_value: float = float(filter_str)
+            value: float = cell_content.value or float("inf")
+        except ValueError:
+            # Fall back to string comparison if filter_str is not a number
+            filter_value: str = filter_str
+            value: str = cell_content.plain
+        assert type(value) is type(filter_value), "Type mismatch"
+
+        if filter_mode == "equal":
+            matched = value == filter_value
+        elif filter_mode == "smaller":
+            matched = value < filter_value
+        elif filter_mode == "greater":
+            matched = value > filter_value
+        else:
+            raise ValueError(f"Invalid filter_mode for Number type: {filter_mode}")
+
+    return matched != inverse
 
 
-@lru_cache(maxsize=CACHE_SIZE)
-def send_for_analysis(query: SlowQuery | QueryGroup) -> Tuple[str, str]:
-    password = ""  # FIXME?
-    r = requests.post(
-        API_URL + "/new.json",
-        json={"query": format_sql(query.sql), "plan": query.plan, "password": password},
-    )
-    r.raise_for_status()
-    delete_key = r.json().get("deleteKey")
-    plan_id = r.json().get("id")
-    url = API_URL + "/plan/" + plan_id
-    delete_url = url + "/" + delete_key
-    return (url, delete_url)
+def shorten_str(text: str, max_length: int = 80) -> str:
+    """Shorten a string to a maximum length, adding ellipsis if necessary"""
+    text = text.replace("\n", " ")
+
+    if len(text) <= max_length:
+        return text
+
+    return text[: max_length - 1] + "…"
 
 
-@lru_cache(maxsize=CACHE_SIZE)
+@lru_cache(maxsize=1024)
 def format_sql(sql: str, inline=False) -> str:
+    """Pretty-print and color SQL using sqlparse, with optional inline formatting"""
     # Huge queries can cause pglast or textual to freeze, so we limit the size
     # of the query to 10000 characters
     shortened = False
@@ -225,16 +316,8 @@ def format_sql(sql: str, inline=False) -> str:
         return sql
 
 
-def shorten_str(text: str, max_length: int = 80) -> str:
-    text = text.replace("\n", " ")
-
-    if len(text) <= max_length:
-        return text
-
-    return text[: max_length - 1] + "…"
-
-
 def extract_runtime_ms(message: str) -> float | None:
+    """Extract runtime in milliseconds from a PostgreSQL log message"""
     if not message.startswith("duration: "):
         return None
 
@@ -246,6 +329,7 @@ def extract_runtime_ms(message: str) -> float | None:
 
 
 def extract_query(message: str) -> str:
+    """Extract SQL query from a PostgreSQL log message"""
     if message == "":
         return ""
     lines = message.splitlines()
@@ -269,14 +353,16 @@ def extract_query(message: str) -> str:
 
 
 def extract_plan(message: str) -> str:
+    """Extract SQL plan from a PostgreSQL log message"""
     lines = message.splitlines()
-    if len(lines) < 2 or " plan: " not in lines[0]:
+    if len(lines) < 2 or " plan:" not in lines[0]:
         return ""
     sql = "\n".join(lines[2:]).strip()
     return sql
 
 
 def extract_regex(regex: re.Pattern, sql: str) -> str:
+    """Extract a regex match from a SQL string"""
     match = regex.search(sql)
     if match:
         # Return first capturing group that is not None
@@ -286,20 +372,27 @@ def extract_regex(regex: re.Pattern, sql: str) -> str:
     return "-"
 
 
-def find_latest_log() -> Path:
+def find_latest_log(log_dir: Path) -> Path:
+    """Find the latest PostgreSQL log file in the given directory"""
     files = sorted(
-        LOG_DIR.glob("postgresql-*.json"),
+        log_dir.glob("postgresql-*.json"),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
 
     if not files:
-        raise FileNotFoundError(f"No log files found at {LOG_DIR}")
+        raise FileNotFoundError(f"No log files found at {log_dir}")
 
     return files[0]
 
 
 def aggregate(set_: set, aggregation_mode: str) -> int | str:
+    """Aggregate a set of values (i.e. SlowQuerys) based on the aggregation mode.
+    Supported aggregation modes:
+    - "count": return the number of elements in the set
+    - "sample": return a sample element from the set
+    - "list": return a comma-separated list of elements in the set
+    """
     if aggregation_mode == "count":
         return len({e for e in set_ if e != "-"})
     elif aggregation_mode == "sample":
@@ -313,7 +406,9 @@ def aggregate(set_: set, aggregation_mode: str) -> int | str:
 def group_queries(
     queries: list[SlowQuery],
     group_by: str = "query_id",
+    EXTRA_FIELDS: list[dict[str, str]] = [],
 ) -> list[QueryGroup]:
+    """Group queries by a given field (query_id, query, plan…) and aggregate the other fields"""
     groups: dict[str, list[SlowQuery]] = defaultdict(list)
 
     for query in queries:
@@ -326,6 +421,17 @@ def group_queries(
 
     for group, items in groups.items():
         runtimes = [q.runtime_ms for q in items]
+        finite_runtimes = [r for r in runtimes if r < float("inf")]
+        if finite_runtimes:
+            avg_runtime = sum(finite_runtimes) / len(finite_runtimes)
+            max_runtime = max(finite_runtimes)
+            total_runtime = sum(finite_runtimes)
+            tainted = len(finite_runtimes) < len(runtimes)
+        else:
+            avg_runtime = float("inf")
+            max_runtime = float("inf")
+            total_runtime = float("inf")
+            tainted = False
 
         # Aggregate fields
         extra_fields = {}
@@ -352,9 +458,10 @@ def group_queries(
                 sql=items[0].sql,
                 plan=items[0].plan,
                 count=len(items),
-                total_runtime_ms=sum(runtimes),
-                avg_runtime_ms=sum(runtimes) / len(runtimes),
-                max_runtime_ms=max(runtimes),
+                total_runtime_ms=total_runtime,
+                avg_runtime_ms=avg_runtime,
+                max_runtime_ms=max_runtime,
+                includes_cancled=tainted,
                 extra_fields=extra_fields,
             )
         )
@@ -362,7 +469,8 @@ def group_queries(
     return result
 
 
-def parse_log_file(path: Path) -> list[SlowQuery]:
+def parse_log_file(path: Path, EXTRA_FIELDS: list[dict[str, str]]) -> list[SlowQuery]:
+    """Parse a PostgreSQL log file and return a list of SlowQuery objects"""
     result: list[SlowQuery] = []
 
     with path.open("r", encoding="utf-8") as handle:
@@ -375,17 +483,25 @@ def parse_log_file(path: Path) -> list[SlowQuery]:
             message = entry.get("message")
             if not isinstance(message, str):
                 continue
-            if not message.startswith("duration: "):
+            if message.startswith("duration: "):
+                # Long running query
+                runtime_ms = extract_runtime_ms(message)
+                if runtime_ms is None:
+                    continue
+
+                sql = extract_query(message)
+                plan = extract_plan(message)
+            elif message == "canceling statement due to statement timeout":
+                # The query was canceled due to a timeout
+                runtime_ms = float("inf")
+                sql = entry.get("statement")
+                plan = ""
+            else:
+                # Ignore other log messages
                 continue
 
-            runtime_ms = extract_runtime_ms(message)
-            if runtime_ms is None:
-                continue
-
-            sql = extract_query(message)
-            plan = extract_plan(message)
             extra_fields = {
-                field["key"]: extract_regex(field["regex"], sql)
+                field["key"]: extract_regex(re.compile(field["regex"]), sql)
                 for field in EXTRA_FIELDS
             }
 
@@ -404,10 +520,13 @@ def parse_log_file(path: Path) -> list[SlowQuery]:
     return result
 
 
-def parse_log_files(paths: list[Path]) -> list[SlowQuery]:
+def parse_log_files(
+    paths: list[Path], extra_fields: list[dict[str, str]]
+) -> list[SlowQuery]:
+    """Parse multiple PostgreSQL log files and return a list of SlowQuery objects"""
     result: list[SlowQuery] = []
     for path in paths:
-        result.extend(parse_log_file(path))
+        result.extend(parse_log_file(path, extra_fields))
     return result
 
 
@@ -442,26 +561,59 @@ class FilterScreen(Screen):
         width: 100%;
     }
     """
+    app: SlowQueryApp
 
-    def __init__(self, column_list: list[str]):
+    def __init__(self, column_defs: list[dict[str, str]]):
         super().__init__()
-        self.column_list = column_list
-        self.radio_buttons = []
-        self.modes = [
+        self.column_typed = {c["key"]: c.get("type", "text") for c in column_defs}
+        self.current_type = None
+
+    def get_text_filter_modes(self):
+        return [
             RadioButton("substring", value=True),
             RadioButton("exact"),
             RadioButton("regex"),
         ]
 
+    def get_numeric_filter_modes(self):
+        return [
+            RadioButton("equal", value=True),
+            RadioButton("smaller"),
+            RadioButton("greater"),
+        ]
+
+    async def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id != "column":
+            return
+
+        column = str(event.value)
+        if column not in self.column_typed:
+            return
+
+        modes = (
+            self.get_numeric_filter_modes()
+            if self.column_typed[column] == "number"
+            else self.get_text_filter_modes()
+        )
+
+        old_radio_set = self.query_one("#mode", RadioSet)
+        parent = self.query_one("#dialog", Vertical)
+        checkbox = self.query_one("#inverse")
+
+        await old_radio_set.remove()
+        await parent.mount(RadioSet(*modes, id="mode"), before=checkbox)
+
     def compose(self) -> ComposeResult:
         yield Vertical(
             Label("Filter Table", id="title"),
-            Select.from_values(self.column_list, id="column", value="sql"),
+            Select.from_values(
+                self.column_typed.keys(), id="column", value="sql", allow_blank=False
+            ),
             Input(
                 placeholder="Type filter text…",
                 id="filter",
             ),
-            RadioSet(*self.modes, id="mode"),
+            RadioSet(*self.get_text_filter_modes(), id="mode"),
             Checkbox("Inverse", id="inverse"),
             Button("Apply Filter", variant="primary", id="apply"),
             id="dialog",
@@ -477,13 +629,13 @@ class FilterScreen(Screen):
         self.apply_filter()
 
     def apply_filter(self) -> None:
-        column = self.query_one("#column")
-        input_widget = self.query_one("#filter")
-        mode = self.query_one("#mode")
-        inverse = self.query_one("#inverse")
+        column = self.query_one("#column", Select)
+        input_widget = self.query_one("#filter", Input)
+        mode = self.query_one("#mode", RadioSet)
+        inverse = self.query_one("#inverse", Checkbox)
 
         self.app.filter(
-            column=column.value,
+            column=str(column.value),
             filter_str=input_widget.value,
             filter_mode=mode.pressed_button.label.plain,
             inverse=inverse.value,
@@ -521,11 +673,22 @@ class SlowQueryApp(App[None]):
 
     def __init__(
         self,
+        pg: PostgreSQL,
+        analyzer: Analyzer,
+        columns_plain: list[dict[str, str]],
+        columns_grouped: list[dict[str, str]],
+        extra_fields: list[dict[str, str]],
         queries: list[SlowQuery],
         grouped_queries: Optional[dict[str, list[QueryGroup]]] = None,
         grouped_by=None,
     ) -> None:
         super().__init__()
+        self.pg = pg
+        self.analyzer = analyzer
+        self.columns_plain = columns_plain + extra_fields
+        self.columns_grouped = columns_grouped + extra_fields
+        self.extra_fields = extra_fields
+        self.extra_field_keys = [field["key"] for field in extra_fields]
         self.queries = queries
         self.grouped_by = grouped_by
         if grouped_queries:
@@ -538,7 +701,7 @@ class SlowQueryApp(App[None]):
             self.sort_column = 3
         else:
             self.available_groupings = [None, "query_id"]
-            self.available_groupings += [field["key"] for field in EXTRA_FIELDS]
+            self.available_groupings += self.extra_field_keys
             self.sort_column = -1
         self.sort_reverse = True
         self.selected_row = 0
@@ -593,6 +756,7 @@ class SlowQueryApp(App[None]):
             return
         details = self.query_one("#details", TextArea)
         details.load_text(format_sql(query.sql) + "\n\n" + query.plan)
+        self.refresh_bindings()
 
     def update_sort(self) -> None:
         table = self.query_one(DataTable)
@@ -621,20 +785,20 @@ class SlowQueryApp(App[None]):
             self.update_details()
 
     def action_filter(self) -> None:
-        self.push_screen(FilterScreen([c["key"] for c in self.columns]))
+        self.push_screen(FilterScreen(self.columns))
 
     def filter(
         self, column: str, filter_str: str, filter_mode: str, inverse: bool
     ) -> None:
         table = self.query_one(DataTable)
         # If it was already filtered, we first recreate the original
-        if self.filter:
+        if self.filtered:
             table.clear(columns=True)
             self.on_mount()
         to_remove = []
-        for row_key, row in table.rows.items():
-            value = table.get_cell(row_key, column).plain
-            if filter_text(
+        for row_key, _row in table.rows.items():
+            value = table.get_cell(row_key, column)
+            if not matches_filter(
                 value,
                 filter_str=filter_str,
                 filter_mode=filter_mode,
@@ -670,7 +834,7 @@ class SlowQueryApp(App[None]):
             self.notify("No query selected")
             return
         try:
-            result = send_for_analysis(query)
+            result = self.analyzer.send_for_analysis(query)
 
             self.notify(
                 "Successfully sent: " + result[0],
@@ -699,8 +863,8 @@ class SlowQueryApp(App[None]):
             )
             return
         try:
-            query.plan = run_explain_analyze(query.sql)
-            result = send_for_analysis(query)
+            query.plan = self.pg.run_explain_analyze(query.sql)
+            result = self.analyzer.send_for_analysis(query)
 
             self.notify(
                 "Successfully executed and sent: " + result[0],
@@ -723,13 +887,14 @@ class SlowQueryApp(App[None]):
         table = self.query_one(DataTable)
         table.clear(columns=True)
         self.on_mount()
+        self.refresh_bindings()
 
     def on_mount(self) -> None:
         table = self.query_one(DataTable)
 
         table.cursor_type = "row"
         table.zebra_stripes = True
-        width_sql_column = self.viewport_size[0] - 100 - 20 * len(EXTRA_FIELDS)
+        width_sql_column = self.viewport_size[0] - 100 - 20 * len(self.extra_field_keys)
         # Handle small terminals
         if self.viewport_size[1] < 25:
             layout = self.query_one("#layout")
@@ -741,10 +906,10 @@ class SlowQueryApp(App[None]):
         if self.grouped_by:
             if self.grouped_by not in self.grouped_queries:
                 self.grouped_queries[self.grouped_by] = group_queries(
-                    self.queries, self.grouped_by
+                    self.queries, self.grouped_by, self.extra_fields
                 )
-            self.columns = COLUMNS_GROUPED
-            for c in COLUMNS_GROUPED:
+            self.columns = self.columns_grouped
+            for c in self.columns:
                 key = c["key"]
                 if key != self.grouped_by and c.get("aggregation") == "count":
                     name = "# " + c["name"]
@@ -762,9 +927,9 @@ class SlowQueryApp(App[None]):
             for index, group in enumerate(self.grouped_queries[self.grouped_by]):
                 table.add_row(
                     Number(group.count),
-                    Number(group.avg_runtime_ms),
-                    Number(group.max_runtime_ms),
-                    Number(group.total_runtime_ms),
+                    Number(group.avg_runtime_ms, add_asterisk=group.includes_cancled),
+                    Number(group.max_runtime_ms, add_asterisk=group.includes_cancled),
+                    Number(group.total_runtime_ms, add_asterisk=group.includes_cancled),
                     Text(str(group.query_id)),
                     Text(
                         shorten_str(
@@ -773,15 +938,15 @@ class SlowQueryApp(App[None]):
                         )
                     ),
                     *[
-                        Text(str(group.extra_fields.get(field["key"], "-")))
-                        for field in EXTRA_FIELDS
+                        Text(str(group.extra_fields.get(field_key, "-")))
+                        for field_key in self.extra_field_keys
                     ],
                     key=str(index),
                 )
 
         else:
-            self.columns = COLUMNS_PLAIN
-            for c in COLUMNS_PLAIN:
+            self.columns = self.columns_plain
+            for c in self.columns:
                 c["display_name"] = c["name"]
                 # Hack: Add two spaces to the end of the name to make sure the
                 # column is wide enough for the sort indicator (▼ or ▲)
@@ -802,8 +967,8 @@ class SlowQueryApp(App[None]):
                     ),
                     Text(query.query_id),
                     *[
-                        Text(query.extra_fields.get(field["key"], "-"))
-                        for field in EXTRA_FIELDS
+                        Text(query.extra_fields.get(field_key, "-"))
+                        for field_key in self.extra_field_keys
                     ],
                     key=str(index),
                 )
@@ -841,6 +1006,14 @@ def main() -> None:
     )
 
     parser.add_argument(
+        "-c",
+        "--config-file",
+        type=Path,
+        help="Path to slowtop config file"
+        + " (default: ~/.config/slowtop.cfg or /etc/slowtop/slowtop.cfg;"
+        + f" see {CONFIG_EXAMPLE})",
+    )
+    parser.add_argument(
         "-g",
         "--grouped",
         action="store_true",
@@ -848,7 +1021,7 @@ def main() -> None:
     )
     parser.add_argument(
         "-s",
-        "--stat_statements",
+        "--stat-statements",
         action="store_true",
         help="Load queries from pg_stat_statements instead of logfiles",
     )
@@ -868,21 +1041,77 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    if args.config_file:
+        config_file = args.config_file
+    elif USER_CONFIG_FILE.exists():
+        config_file = USER_CONFIG_FILE
+    elif SYSTEM_CONFIG_FILE.exists():
+        config_file = SYSTEM_CONFIG_FILE
+    else:
+        config_file = None
+
+    if config_file:
+        try:
+            config = tomllib.loads(config_file.read_text())
+        except tomllib.TOMLDecodeError as ex:
+            print(f"Invalid config file {args.config_file} – {ex}", file=sys.stderr)
+            print(f"See {CONFIG_EXAMPLE} for an example config file.", file=sys.stderr)
+            sys.exit(1)
+        except FileNotFoundError:
+            print(
+                f"Config file {args.config_file} not found – see {CONFIG_EXAMPLE} for an example",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        except PermissionError:
+            print(
+                f"Permission denied reading config file {args.config_file}",
+                file=sys.stderr,
+            )
+            sys.exit(3)
+    else:
+        config = {}
+
+    EXTRA_FIELDS = config.get("EXTRA_FIELDS", [])
+    LOCALE = config.get("LOCALE", "")
+    LOG_DIR = Path(config.get("LOG_DIR", "/var/log/postgresql"))
+
+    pg = PostgreSQL(config.get("PG_CONNECTION", {}))
+    analyzer = Analyzer(
+        config.get("API_URL", "https://explain.dalibo.com"),
+        config.get("API_PASS", ""),
+    )
+
+    locale.setlocale(locale.LC_ALL, LOCALE)
+
     if args.stat_statements and args.logfiles:
         parser.error("Cannot use --stat_statements and logfiles together")
 
     if args.stat_statements:
-        grouped_queries = get_pg_stat_statements()
+        grouped_queries = pg.get_pg_stat_statements()
         app = SlowQueryApp(
+            pg=pg,
+            analyzer=analyzer,
+            columns_plain=COLUMNS_PLAIN,
+            columns_grouped=COLUMNS_GROUPED,
+            extra_fields=EXTRA_FIELDS,
             queries=[],
             grouped_queries={"query_id": grouped_queries},
             grouped_by="query_id",
         )
     else:
-        logfiles = args.logfiles or [find_latest_log()]
-        queries = parse_log_files(logfiles)
+        logfiles = args.logfiles or [find_latest_log(LOG_DIR)]
+        queries = parse_log_files(logfiles, extra_fields=EXTRA_FIELDS)
         group_by = "query_id" if args.grouped else None
-        app = SlowQueryApp(queries, grouped_by=group_by)
+        app = SlowQueryApp(
+            pg=pg,
+            analyzer=analyzer,
+            columns_plain=COLUMNS_PLAIN,
+            columns_grouped=COLUMNS_GROUPED,
+            extra_fields=EXTRA_FIELDS,
+            queries=queries,
+            grouped_by=group_by,
+        )
 
     app.run()
 
