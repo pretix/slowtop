@@ -6,10 +6,13 @@ import base64
 import json
 import locale
 import math
+import os
 import re
 import sys
+import tempfile
 import tomllib
 from collections import defaultdict
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -19,9 +22,10 @@ import pglast
 import psycopg
 import requests
 import rich.text
+from textual import work
 from textual.app import App, ComposeResult
-from textual.containers import Grid, Vertical
-from textual.screen import Screen
+from textual.containers import Grid, Horizontal, Vertical
+from textual.screen import ModalScreen, Screen
 from textual.widgets import (Button, Checkbox, DataTable, Footer, Header,
                              Input, Label, RadioButton, RadioSet, Select,
                              TextArea)
@@ -320,6 +324,11 @@ def format_sql(sql: str, inline=False) -> str:
         return sql
 
 
+def contains_placeholders(sql: str) -> bool:
+    """Check if the SQL query contains placeholders like $1, $2, etc."""
+    return bool(re.search(r"\$\d+", sql))
+
+
 def extract_runtime_ms(message: str) -> float | None:
     """Extract runtime in milliseconds from a PostgreSQL log message"""
     if not message.startswith("duration: "):
@@ -532,6 +541,40 @@ def parse_log_files(
     for path in paths:
         result.extend(parse_log_file(path, extra_fields))
     return result
+
+
+class Confirm(ModalScreen[bool]):
+    CSS = """
+    Confirm {
+        background: $surface 90%;
+        align: center middle;
+    }
+    Vertical {
+        width: 50;
+        height: 10;
+        border: round $accent;
+    }
+    Horizontal {
+        align: center middle;
+        content-align: center middle;
+    }
+    """
+
+    def __init__(self, message: str):
+        super().__init__()
+        self.message = message
+
+    def compose(self):
+        yield Vertical(
+            Label(self.message, shrink=True),
+            Horizontal(
+                Button("Yes", variant="success", id="yes"),
+                Button("No", variant="error", id="no"),
+            ),
+        )
+
+    def on_button_pressed(self, event: Button.Pressed):
+        self.dismiss(event.button.id == "yes")
 
 
 class FilterScreen(Screen):
@@ -792,9 +835,9 @@ class SlowQueryApp(App[None]):
 
             table.sort(sort_col_key, key=natural_sort, reverse=self.sort_reverse)
             table.refresh()
-                cell_key = table.coordinate_to_cell_key(table.cursor_coordinate)
-                self.selected_row = int(cell_key[0].value or 0)
-                self.update_details()
+            cell_key = table.coordinate_to_cell_key(table.cursor_coordinate)
+            self.selected_row = int(cell_key[0].value or 0)
+            self.update_details()
 
     def action_filter(self) -> None:
         self.push_screen(FilterScreen(self.columns))
@@ -865,7 +908,9 @@ class SlowQueryApp(App[None]):
                 severity="error",
             )
 
-    def action_explain_analyze(self) -> None:
+    @work
+    async def action_explain_analyze(self) -> None:
+        assert isinstance(self.pg, PostgreSQL)
         query = self.get_selected_query()
 
         if query is None:
@@ -878,6 +923,32 @@ class SlowQueryApp(App[None]):
                 severity="warning",
             )
             return
+        if self.queries == [] and contains_placeholders(query.sql):
+            if await self.push_screen_wait(
+                Confirm(
+                    "This query contains placeholders.\n"
+                    "Open it in the EDITOR to fill them in before running EXPLAIN ANALYZE?",
+                )
+            ):
+                try:
+                    # write to a temporary file and open it in the editor
+                    with tempfile.NamedTemporaryFile(mode="w+") as f:
+                        f.write(query.sql)
+                        f.flush()
+                        with self.suspend():
+                            os.system(f"{os.environ.get('EDITOR', 'vi')} '{f.name}'")
+                        # don't modify the original query
+                        query = deepcopy(query)
+                        f.seek(0)
+                        query.sql = f.read()
+                except (OSError, IOError) as e:
+                    self.notify(
+                        f"Error editing query: {e}",
+                        severity="error",
+                    )
+                    return
+            else:
+                return
         try:
             query.plan = self.pg.run_explain_analyze(query.sql)
             result = self.analyzer.send_for_analysis(query)
@@ -1095,7 +1166,7 @@ def main() -> None:
     LOCALE = config.get("LOCALE", "")
     LOG_DIR = Path(config.get("LOG_DIR", "/var/log/postgresql"))
 
-        pg = PostgreSQL(config.get("PG_CONNECTION", {}))
+    pg = PostgreSQL(config.get("PG_CONNECTION", {}))
     analyzer = Analyzer(
         config.get("API_URL", "https://explain.dalibo.com"),
         config.get("API_PASS", ""),
