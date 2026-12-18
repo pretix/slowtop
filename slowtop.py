@@ -236,6 +236,18 @@ def osc52_copy(text: str, driver=sys.stdout) -> None:
     driver.flush()
 
 
+def is_select_statement(query: SlowQuery | QueryGroup) -> bool:
+    """Check if the query is an SELECT statement"""
+    if isinstance(query, SlowQuery):
+        return query.ps == "SELECT"
+    elif isinstance(query, QueryGroup):
+        tree = pglast.parse_sql(query.sql)
+        if len(tree) == 1 and isinstance(tree[0], pglast.node.RawStmt):
+            stmt = tree[0].stmt
+            return isinstance(stmt, pglast.node.SelectStmt)
+        return False
+
+
 def matches_filter(
     cell_content: Text | Number, filter_str: str, filter_mode: str, inverse: bool
 ) -> bool:
@@ -948,7 +960,7 @@ class SlowQueryApp(App[None]):
             self.notify("No query selected")
             return
 
-        if isinstance(query, SlowQuery) and query.ps != "SELECT":
+        if not is_select_statement(query):
             self.notify(
                 "Only SELECT queries can be safely run with EXPLAIN ANALYZE",
                 severity="warning",
