@@ -32,6 +32,11 @@ dependencies = [
     "textual[syntax]",
 ]
 
+[dependency-groups]
+test = [
+    "pytest",
+]
+
 [project.scripts]
 slowtop = "slowtop:main"
 
