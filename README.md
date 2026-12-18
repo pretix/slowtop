@@ -9,6 +9,7 @@ Features
 * Show overview over all queries with their duration
 * Show queries scrollable, pretty printed with syntax highlighting
 * Show queries grouped by query_id with statistical data
+* Filter queries by any field
 * Send selected queries plan to [explain.dalibo.com](https://explain.dalibo.com) or an compatible site
 * Run queries to get detailed execution plan
 * Copy queries to clipboard (even works over ssh)
