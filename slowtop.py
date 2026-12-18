@@ -34,6 +34,9 @@ from textual.widgets.data_table import ColumnKey
 APP_NAME = "slowtop"
 VERSION = "0.1.0"
 
+CACHE_SIZE = 1024
+THRESHOLD_FAST_FORMAT = 1000
+
 # Config file locations
 USER_CONFIG_FILE = Path.home() / ".config" / "slowtop.cfg"
 SYSTEM_CONFIG_FILE = Path("/etc/slowtop/slowtop.cfg")
@@ -203,7 +206,7 @@ class Analyzer:
         self.api_url = url
         self.password = password
 
-    @lru_cache(maxsize=1024)
+    @lru_cache(maxsize=CACHE_SIZE)
     def send_for_analysis(self, query: SlowQuery | QueryGroup) -> Tuple[str, str]:
         r = requests.post(
             self.api_url + "/new.json",
@@ -291,11 +294,14 @@ def shorten_str(text: str, max_length: int = 80) -> str:
     return text[: max_length - 1] + "…"
 
 
-@lru_cache(maxsize=1024)
-def format_sql(sql: str, inline=False) -> str:
-    """Pretty-print and color SQL using sqlparse, with optional inline formatting"""
-    # Huge queries can cause pglast or textual to freeze, so we limit the size
-    # of the query to 10000 characters
+@lru_cache(maxsize=CACHE_SIZE)
+def format_sql(sql: str, preserve_comments=True) -> str:
+    """
+    Pretty-print queries using pglast.
+
+    Huge queries can cause pglast or textual to freeze, so we first shorten big
+    lists of ids and if that isn't sufficient, truncate the query.
+    """
     shortened = False
     tmp = re.sub(r"\([0-9, ]{1000,}\)", '("<...>")', sql)
     if tmp != sql:
@@ -303,7 +309,6 @@ def format_sql(sql: str, inline=False) -> str:
         sql = tmp
     if len(sql) > 100000:
         return sql[:100000]
-    preserve_comments = not inline
     try:
         pretty = pglast.prettify(
             sql,
@@ -311,9 +316,7 @@ def format_sql(sql: str, inline=False) -> str:
             semicolon_after_last_statement=True,
             preserve_comments=preserve_comments,
         )
-        if inline:
-            return " ".join(pretty.split())
-        elif shortened:
+        if shortened:
             return "/* WARNING: Query shortened due to extreme length */\n" + pretty
         else:
             return pretty
@@ -322,6 +325,21 @@ def format_sql(sql: str, inline=False) -> str:
     except Exception:
         # If anything goes wrong, we just return the original SQL
         return sql
+
+
+@lru_cache(maxsize=CACHE_SIZE)
+def format_sql_inline(sql: str, max_length: int, fast_mode: bool = True) -> str:
+    """
+    Format an sql to be displayed in the table.
+
+    If the list of rows isn't too long (fast_mode=False) we use pglast via
+    format_sql to properly format the query, otherwise we just remove comments.
+    """
+    if not fast_mode:
+        sql = format_sql(sql, preserve_comments=False)
+    sql = " ".join(sql.split())
+    sql = re.sub(r"/\*.*?\*/", "", sql, flags=re.DOTALL).replace("  ", " ")
+    return shorten_str(sql, max_length)
 
 
 def contains_placeholders(sql: str) -> bool:
@@ -1011,6 +1029,9 @@ class SlowQueryApp(App[None]):
                 table.add_column(Text(name_), key=c["key"])
                 table.columns[ColumnKey(c["key"])].label = Text(name)
 
+            fast_mode = (
+                len(self.grouped_queries[self.grouped_by]) > THRESHOLD_FAST_FORMAT
+            )
             for index, group in enumerate(self.grouped_queries[self.grouped_by]):
                 table.add_row(
                     Number(group.count),
@@ -1019,9 +1040,8 @@ class SlowQueryApp(App[None]):
                     Number(group.total_runtime_ms, add_asterisk=group.includes_cancled),
                     Text(str(group.query_id)),
                     Text(
-                        shorten_str(
-                            format_sql(group.sql, inline=True),
-                            max_length=width_sql_column,
+                        format_sql_inline(
+                            group.sql, fast_mode=fast_mode, max_length=width_sql_column
                         )
                     ),
                     *[
@@ -1041,15 +1061,15 @@ class SlowQueryApp(App[None]):
                 table.add_column(Text(name_), key=c["key"])
                 table.columns[ColumnKey(c["key"])].label = Text(c["name"])
 
+            fast_mode = len(self.queries) > THRESHOLD_FAST_FORMAT
             for index, query in enumerate(self.queries):
                 table.add_row(
                     Text(query.time),
                     Number(query.runtime_ms),
                     Text(query.ps),
                     Text(
-                        shorten_str(
-                            format_sql((query.sql), inline=True),
-                            max_length=width_sql_column,
+                        format_sql_inline(
+                            query.sql, fast_mode=fast_mode, max_length=width_sql_column
                         )
                     ),
                     Text(query.query_id),
