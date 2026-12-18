@@ -32,7 +32,7 @@ from textual.widgets import (Button, Checkbox, DataTable, Footer, Header,
 from textual.widgets.data_table import ColumnKey
 
 APP_NAME = "slowtop"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 CACHE_SIZE = 1024
 THRESHOLD_FAST_FORMAT = 1000
