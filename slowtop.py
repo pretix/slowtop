@@ -164,12 +164,15 @@ class PostgreSQL:
                 rows = cur.fetchall()
         return json.dumps(rows[0][0], indent=2)
 
-    def get_pg_stat_statements(self) -> list[QueryGroup]:
+    def get_pg_stat_statements(self, all_databases: bool = True) -> list[QueryGroup]:
         """Get queries from pg_stat_statements"""
         sql = """
         SELECT query, queryid, calls, total_exec_time, mean_exec_time, max_exec_time
-        FROM pg_stat_statements;
+        FROM pg_stat_statements
         """
+        if not all_databases:
+            sql += "WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())"
+        sql += ";"
         with psycopg.connect(**self.PG_CONNINFO) as conn:
             conn.set_read_only(True)
             with conn.cursor() as cur:
@@ -1133,7 +1136,13 @@ def main() -> None:
         "-s",
         "--stat-statements",
         action="store_true",
-        help="Load queries from pg_stat_statements instead of logfiles",
+        help="Load queries from pg_stat_statements instead of logfiles (current db only)",
+    )
+    parser.add_argument(
+        "-S",
+        "--stat-statements-full",
+        action="store_true",
+        help="Load queries from pg_stat_statements instead of logfiles (all databases)",
     )
     parser.add_argument(
         "logfiles",
@@ -1194,17 +1203,26 @@ def main() -> None:
 
     locale.setlocale(locale.LC_ALL, LOCALE)
 
-    if args.stat_statements and args.logfiles:
+    if (args.stat_statements or args.stat_statements_full) and args.logfiles:
         parser.error("Cannot use --stat_statements and logfiles together")
 
-    if args.stat_statements:
+    if args.stat_statements or args.stat_statements_full:
         if not pg.check_connection():
             print(
                 "Could not connect to PostgreSQL – check your PG_CONNECTION settings in the config file",
                 file=sys.stderr,
             )
             sys.exit(4)
-        grouped_queries = pg.get_pg_stat_statements()
+        try:
+            grouped_queries = pg.get_pg_stat_statements(
+                all_databases=args.stat_statements_full
+            )
+        except psycopg.errors.UndefinedTable:
+            print(
+                "Could not query pg_stat_statements – is the extension loaded?",
+                file=sys.stderr,
+            )
+            sys.exit(5)
         app = SlowQueryApp(
             pg=pg,
             analyzer=analyzer,
