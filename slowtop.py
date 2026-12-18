@@ -729,6 +729,13 @@ class SlowQueryApp(App[None]):
     #details {
         border: solid $accent;
     }
+
+    FooterKey {
+        &.-disabled * {
+            text-style: none;
+            color: lightgray;
+        }
+    }
     """
     BINDINGS = [
         ("q", "quit", "Quit"),
@@ -1097,19 +1104,21 @@ class SlowQueryApp(App[None]):
         self.details_height -= 1
         grid.styles.grid_rows = "1fr " + str(self.details_height)
 
-    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool:
+    def check_action(
+        self, action: str, parameters: tuple[object, ...]
+    ) -> Optional[bool]:
         """Disable keybindings that won't work anyway."""
         if action in ["explain_analyze", "copy_query"]:
             query = self.get_selected_query()
             if query is None:
-                return False
+                return None
         if action == "explain_analyze":
             if self.pg is None:
                 return False
         if action == "explain":
             query = self.get_selected_query()
             if not isinstance(query, SlowQuery) or not query.plan:
-                return False
+                return None
         if action == "toggle_grouping":
             if len(self.available_groupings) <= 1:
                 return False
