@@ -295,6 +295,8 @@ def shorten_str(text: str, max_length: int = 80) -> str:
     if len(text) <= max_length:
         return text
 
+    if max_length <= 1:
+        return "…"
     return text[: max_length - 1] + "…"
 
 
