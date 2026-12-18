@@ -389,7 +389,7 @@ def extract_query(message: str) -> str:
     if lines[0].startswith("duration: ") and " statement: " in lines[0]:
         split = re.split(r" statement: ", message, maxsplit=1)
         if len(split) == 2:
-            return "\n".join([split[1].strip(), *lines[2:]])
+            return split[1].strip()
     # Option 2: logged by auto_explain with plan
     # Example:
     # duration: 123.456 ms  plan:
