@@ -395,7 +395,7 @@ def extract_query(message: str) -> str:
     # duration: 123.456 ms  plan:
     # Query Text: SELECT * FROM my_table;
     # [plan details...]
-    if len(lines) > 1 and lines[1].startswith("Query Text: "):
+    if len(lines) > 1 and lines[1].lstrip().startswith("Query Text: "):
         sql = lines[1].replace("Query Text: ", "").strip()
         return sql
     return ""
