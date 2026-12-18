@@ -878,9 +878,10 @@ class SlowQueryApp(App[None]):
 
             table.sort(sort_col_key, key=natural_sort, reverse=self.sort_reverse)
             table.refresh()
-            cell_key = table.coordinate_to_cell_key(table.cursor_coordinate)
-            self.selected_row = int(cell_key[0].value or 0)
-            self.update_details()
+            if table.cursor_row >= 0:
+                cell_key = table.coordinate_to_cell_key(table.cursor_coordinate)
+                self.selected_row = int(cell_key[0].value or 0)
+                self.update_details()
 
     def action_filter(self) -> None:
         self.push_screen(FilterScreen(self.columns))
@@ -1114,6 +1115,8 @@ class SlowQueryApp(App[None]):
     def action_decrease_details(self) -> None:
         grid = self.query_one("#layout")
         self.details_height -= 1
+        self.details_height = max(0, self.details_height)
+        self.details_height = min(self.viewport_size[1] - 3, self.details_height)
         grid.styles.grid_rows = "1fr " + str(self.details_height)
 
     def check_action(
