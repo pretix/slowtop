@@ -130,11 +130,12 @@ class QueryGroup:
 class PostgreSQL:
     """Helper class to connect to PostgreSQL"""
 
-    def __init__(self, connection: str | dict):
+    def __init__(self, connection: str | dict, **kwargs):
         # Psycopg accepts either a connection string or key-value-pairs
         if isinstance(connection, str):
             connection = {"conninfo": connection}
         self.PG_CONNINFO = connection
+        self.PG_CONNINFO.update(kwargs)
 
     def check_connection(self) -> bool:
         # Check connection
@@ -1127,6 +1128,13 @@ def main() -> None:
         + f" see {CONFIG_EXAMPLE})",
     )
     parser.add_argument(
+        "--db",
+        "--database",
+        type=str,
+        dest="db",
+        help="Database name to connect to (overrides value from config file)",
+    )
+    parser.add_argument(
         "-g",
         "--grouped",
         action="store_true",
@@ -1195,7 +1203,10 @@ def main() -> None:
     LOCALE = config.get("LOCALE", "")
     LOG_DIR = Path(config.get("LOG_DIR", "/var/log/postgresql"))
 
-    pg = PostgreSQL(config.get("PG_CONNECTION", {}))
+    if args.db:
+        pg = PostgreSQL(config.get("PG_CONNECTION", {}), dbname=args.db)
+    else:
+        pg = PostgreSQL(config.get("PG_CONNECTION", {}))
     analyzer = Analyzer(
         config.get("API_URL", "https://explain.dalibo.com"),
         config.get("API_PASS", ""),
