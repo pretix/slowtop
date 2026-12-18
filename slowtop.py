@@ -326,7 +326,7 @@ def format_sql(sql: str, preserve_comments=True) -> str:
         shortened = True
         sql = tmp
     if len(sql) > 100000:
-        return sql[:100000]
+        return "/* WARNING: Query shortened due to extreme length */\n" + sql[:100000]
     try:
         pretty = pglast.prettify(
             sql,
