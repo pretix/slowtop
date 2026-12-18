@@ -1,0 +1,274 @@
+.TH SLOWTOP 1 "December 2026" "slowtop 0.2.0" "User Commands"
+.SH NAME
+slowtop - interactive PostgreSQL slow query analyzer
+.SH SYNOPSIS
+.B slowtop
+.RB [ -g | --grouped ]
+.RB [ -sS | --stat_statements | --stat_statements_full ]
+.RB [ -v | --version ]
+.RI [ logfile ... ]
+
+.SH DESCRIPTION
+.B slowtop
+is an interactive terminal application for inspecting and analyzing slow PostgreSQL queries.
+
+It reads PostgreSQL JSON log files or retrieves query statistics from
+.B pg_stat_statements
+and presents the results in an interactive table.
+
+Queries can be sorted, filtered, grouped, copied to the clipboard, and submitted to an external PostgreSQL execution-plan visualization service.
+
+The application uses a split-screen interface: the upper portion displays the query table, while the lower portion displays the selected SQL statement and its execution plan.
+
+.SH OPTIONS
+
+.TP
+.BR -c ", " --config-file " " \fIFILE
+Specify a config file to read.
+
+.TP
+.BR -db ", " --database " " \fIDATABASE
+Specify the name of the database to wich to connect. Overrides database configured in the config file.
+
+.TP
+.BR -g ", " --grouped
+Start with queries grouped by query identifier (query_id).
+
+.TP
+.BR -s ", " --stat_statements
+Retrieve query statistics from PostgreSQL's
+.B pg_stat_statements
+extension instead of reading log files.
+
+Queries are displayed grouped by query identifier. This option cannot be combined with positional log-file arguments.
+
+.TP
+.BR -S ", " --stat_statements_full
+Like 
+.B -s
+but displays queries from all databases.
+
+.TP
+.BR -v ", " --version
+Display the program version and exit.
+
+.TP
+.I logfile
+One or more PostgreSQL JSON log files to analyze.
+
+When omitted, slowtop automatically selects the most recently modified file matching
+.B postgresql-*.json
+in the configured log directory.
+
+
+.SH INTERACTIVE CONTROLS
+The following keyboard shortcuts are available while the application is running:
+.TP
+.B q
+Quit the application.
+.TP
+.B a
+Analyze the selected query using the external execution-plan visualization service. The query and its existing execution plan are submitted without executing the query again.
+This action is available for log-file entries that contain an execution plan.
+.TP
+.B A
+Execute the selected query using PostgreSQL
+.B EXPLAIN ANALYZE
+and submit the resulting execution plan to the external visualization service.
+
+For security reasons, this action is restricted to queries identified as
+.B SELECT
+by the log entry's query-type field and is executed read-only.
+
+The generated plan includes the options
+.B ANALYZE,
+.B VERBOSE,
+.B BUFFERS,
+.B WAL,
+.B SETTINGS
+and
+.B FORMAT JSON.
+
+.TP
+.B +
+Increase the height of the sql and execution-plan details panel.
+.TP
+.B -
+Decrease the height of the sql and execution-plan details panel.
+.TP
+.B g
+Cycle through the available grouping modes.
+
+.TP
+.B s
+Switch the active sort column to the next column.
+.TP
+.B r
+Toggle the sort direction.
+.TP
+.B c
+Copy the formatted SQL statement of the selected query to the clipboard using the terminal's OSC 52 clipboard escape sequence.
+
+Clipboard support depends on the terminal emulator and its configuration.
+.TP
+.B f
+Open the filter dialog.
+
+.SH DATA SOURCES
+.SS PostgreSQL JSON log files
+slowtop expects JSON log files containing PostgreSQL duration messages.
+
+The application supports three common PostgreSQL log types:
+.IP \[bu] 3
+.B log_min_duration_statement
+entries containing a duration and SQL statement.
+.IP \[bu] 3
+.B auto_explain
+entries containing a duration, query text, and execution plan.
+.IP \[bu] 3
+.B canceled queries
+are logged without duration.
+
+.SS pg_stat_statements
+When invoked with
+.BR --stat_statements or
+.BR --stat_statements_full ,
+slowtop connects to the configured PostgreSQL instance and queries
+.BR pg_stat_statements .
+
+This mode provides only aggregated execution statistics rather than individual log events. Consequently, timestamps and individual execution plans are not available from this data source.
+
+.SH CONFIGURATION
+
+A sample configuration is provided in
+.BR slowtop.conf.example
+
+The following configuration variables are supported:
+.TP
+.B API_URL
+Base URL of the external execution-plan visualization service. Defaults to
+.BR https://explain.dalibo.com .
+The service must be compatible with PEV2.
+
+.TP
+.B LOG_DIR
+Directory containing PostgreSQL JSON log files. Defaults to
+.BR /var/log/postgresql .
+
+.TP
+.B EXTRA_FIELDS
+Optional list of custom fields to extract from SQL statements using Python regular expressions.
+
+Each field is configured with the following attributes:
+.RS
+.TP
+.B name
+Human-readable column name.
+.TP
+.B key
+Internal field identifier.
+.TP
+.B justify
+Column text alignment. Must be "left" or "right".
+.TP
+.B regex
+Python regular expression used to extract the field value. The first non-empty capturing group is used.
+.TP
+.B aggregation
+Aggregation method used when grouping queries. Supported values are:
+.RS
+.IP \[bu] 3
+.B count
+Count distinct non-empty values.
+.IP \[bu] 3
+.B sample
+Display one representative value.
+.IP \[bu] 3
+.B list
+Display all distinct values as a comma-separated list.
+.RE
+.RE
+.TP
+.B PG_CONNINFO
+PostgreSQL connection information.
+
+This may be either a connection string accepted by psycopg or a dictionary of connection parameters.
+
+It is required for
+.B --stat_statements
+and for executing queries with
+.BR A .
+
+.TP
+.B LOCALE
+Locale used for formatting numbers and dates. An empty string uses the system locale.
+
+.SH EXAMPLES
+.TP
+.B slowtop
+Open the most recently modified PostgreSQL JSON log file in the configured log directory.
+.TP
+.B slowtop /var/log/postgresql/postgresql-2026-12-01.json
+Analyze a specific PostgreSQL log file.
+.TP
+.B slowtop /var/log/postgresql/postgresql-*.json
+Analyze multiple matching log files.
+.TP
+.B slowtop -s
+Display aggregated query statistics from
+.BR pg_stat_statements .
+
+.SH DATABASE REQUIREMENTS
+For
+.B --stat_statements
+and query execution using
+.BR A ,
+the configured PostgreSQL connection must have the necessary permissions to access the relevant database objects.
+
+The
+.B pg_stat_statements
+extension must be installed and enabled in the target PostgreSQL instance when using
+.BR --stat_statements .
+
+PostgreSQL JSON logging must be configured appropriately when using log files. For execution-plan extraction, PostgreSQL's
+.B auto_explain
+logging is particularly useful.
+
+.SH SECURITY CONSIDERATIONS
+.B slowtop
+may transmit SQL statements and execution plans to the external service configured through
+.BR API_URL .
+This can expose sensitive information contained in SQL statements, including literal values, schema names, and database structure.
+Review queries and plans before submitting them to an external service or use an self-hosted instance of PEV2.
+
+The
+.B A
+key executes SQL against the configured PostgreSQL database using
+.B EXPLAIN ANALYZE.
+Although the application restricts this action to SELECT statements for individual log entries, execution of a SELECT statement can still have side effects in some circumstances. To minimize risk the connection it configured to be read-only.
+
+.SH FILES
+.TP
+.I /etc/slowtop/slowtop.conf
+System wide configuration file, ignored if a user configuration file is present.
+.TP
+.I ~/.config/slowtop.conf
+User configuration file
+
+.SH EXIT STATUS
+.B 0
+indicates successful termination.
+
+Argument parsing errors, missing configuration, and unhandled application errors may result in a non-zero exit status.
+.SH BUGS
+Report bugs and feature requests on Github
+.UR https://github.com/pretix/slowtop/issues https://github.com/pretix/slowtop/issues
+.UE
+
+.SH AUTHORS
+Michael Schönitzer (pretix GmbH)
+
+.SH SEE ALSO
+.BR psql (1),
+.BR postgres (1),
+.BR auto_explain (1)
