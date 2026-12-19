@@ -464,7 +464,7 @@ def group_queries(
         if group_by == "query_id":
             groups[query.query_id].append(query)
         else:
-            groups[query.extra_fields[group_by]].append(query)
+            groups[query.extra_fields.get(group_by, "-")].append(query)
 
     result: list[QueryGroup] = []
 
